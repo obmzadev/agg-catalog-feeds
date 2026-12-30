@@ -1,8 +1,13 @@
 name: Mirror catalogue feeds
 
+# Three attempts a day. Each gets a new runner, normally with a different IP, because
+# the shared host intermittently serves some runners a non-CSV response. Once an attempt
+# succeeds, the rest skip. GitHub often starts scheduled runs several hours late.
 on:
   schedule:
-    - cron: "17 5 * * *"   # 05:17 UTC = 07:17 SAST (off-peak minute; GitHub delays top-of-hour runs)
+    - cron: "17 5 * * *"    # 07:17 SAST
+    - cron: "17 8 * * *"    # 10:17 SAST
+    - cron: "17 11 * * *"   # 13:17 SAST - last attempt; must match FINAL_CRON below
   workflow_dispatch:
 
 permissions:
@@ -17,35 +22,20 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: main   # latest commit, so a queued attempt sees an earlier one's result
 
       - name: Fetch, validate and stage feeds
+        id: mirror
         env:
           SOURCE_BASE: https://aggwestrand.co.za/wp-content/uploads/wpallimport/files
-        run: |
-          set -uo pipefail
-          mkdir -p docs tmp
-          critical_fail=0
-          # kind:filename:required(1)/optional(0)
-          for spec in "facebook:autotrader-facebook-catalog.csv:1" "tiktok:autotrader-tiktok-catalog.csv:0"; do
-            IFS=: read -r kind name required <<< "$spec"
-            ok=0
-            if curl -fsSL --retry 3 --retry-delay 10 --max-time 90 \
-                 -A "OBM-Catalog-Mirror/1.0 (+https://github.com/obmzadev/agg-catalog-feeds)" \
-                 -o "tmp/$name" "$SOURCE_BASE/$name"; then
-              if python3 scripts/validate.py "$kind" "tmp/$name" "docs/$name"; then
-                cp "tmp/$name" "docs/$name"; ok=1
-              else
-                echo "::error::Validation failed for $name - keeping last published copy"
-              fi
-            else
-              echo "::error::Fetch failed for $name"
-            fi
-            if [ "$ok" = "0" ] && [ "$required" = "1" ]; then critical_fail=1; fi
-          done
-          date -u +"%Y-%m-%dT%H:%M:%SZ" > docs/last-checked.txt
-          echo "critical_fail=$critical_fail" >> "$GITHUB_ENV"
+          EVENT_NAME: ${{ github.event_name }}
+          SCHEDULE: ${{ github.event.schedule }}
+          FINAL_CRON: "17 11 * * *"
+        run: bash scripts/mirror.sh
 
       - name: Commit published files
+        if: steps.mirror.outputs.skipped != '1'
         run: |
           git config user.name "obm-catalog-mirror"
           git config user.email "actions@users.noreply.github.com"
@@ -57,6 +47,8 @@ jobs:
             git push
           fi
 
-      - name: Fail run if the Facebook feed was not refreshed
-        if: env.critical_fail == '1'
-        run: exit 1
+      - name: Fail run if the Facebook feed was not refreshed today
+        if: steps.mirror.outputs.alert == '1'
+        run: |
+          echo "::error::Facebook feed not refreshed. See 'Rejected response' in the fetch step."
+          exit 1
